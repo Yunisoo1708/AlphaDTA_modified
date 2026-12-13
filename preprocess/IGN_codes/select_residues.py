@@ -6,7 +6,37 @@ import pickle
 import multiprocessing
 from itertools import repeat
 import argparse
+import shutil #Used to check whether the 'chimera' program is installed
+import numpy as np
 path_marker = '/'
+
+
+def select_pocket_without_chimera(protein_file, ligand_file, pocket_file, cutoff=10.0):
+    # Does the same job as the Chimera command 'select #1 & #0 z < 10':
+    # keep every protein atom that lies within `cutoff` Angstrom of ANY ligand atom.
+
+    # Read the ligand only to get its atom coordinates. sanitize=False because we do not need
+    # chemistry checks here, and a big ligand (like a whole protein chain) can fail them.
+    ligand = Chem.MolFromMolFile(ligand_file, removeHs=False, sanitize=False)
+    ligand_xyz = ligand.GetConformer().GetPositions() #Array of shape [number of ligand atoms, 3]
+
+    kept_lines = []
+    with open(protein_file) as f:
+        for line in f:
+            if not line.startswith(('ATOM', 'HETATM')): continue #Skip header/END lines
+
+            # In a PDB file the x, y, z coordinates always sit in fixed columns 31-54
+            atom_xyz = np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+
+            # Distance from this protein atom to every ligand atom. Keep it if the closest is near enough
+            distances = np.linalg.norm(ligand_xyz - atom_xyz, axis=1)
+            if distances.min() < cutoff:
+                kept_lines.append(line)
+
+    # Write the kept atoms as the pocket file, the same file Chimera would have written
+    with open(pocket_file, 'w') as f:
+        f.writelines(kept_lines)
+        f.write('END\n')
 
 
 def generate_complex(protein_file, ligand_file):
@@ -27,8 +57,12 @@ def generate_complex(protein_file, ligand_file):
         f.write(filecontent)
 
     try:
-        cmdline = 'chimera --nogui --silent --script %s' % filename
-        os.system(cmdline)
+        # Use Chimera when it is installed (original behaviour). Otherwise select the pocket with numpy
+        if shutil.which('chimera') is not None: #which() returns None when the program is not found
+            cmdline = 'chimera --nogui --silent --script %s' % filename
+            os.system(cmdline)
+        else:
+            select_pocket_without_chimera(protein_file, ligand_file, pocket_file)
 
         # ligand = Chem.SDMolSupplier(ligand_file)[0]
         ligand = Chem.MolFromMolFile(ligand_file)

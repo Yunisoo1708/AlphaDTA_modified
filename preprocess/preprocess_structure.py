@@ -38,16 +38,20 @@ python preprocess/preprocess_structure.py \
 """
 
 import argparse
+import json
 import multiprocessing
 import os
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Set
-
 import pandas as pd
 
 from IGN_codes.graph_constructor import GraphDatasetV2MulPro
 
+# Working OpenBabel binary. The `obabel` on PATH (~/.local/bin) crashes under conda and
+# `babel` is not installed, so both conversions below call this one binary.
+# Override with the OBABEL environment variable if it lives elsewhere.
+OBABEL = os.environ.get("OBABEL", "/home/yunisoo/binder/envs/tmol/bin/obabel")
 
 class AF3PreprocessingPipeline:
     """Pipeline to convert AF3 outputs or released IGN inputs into IGN graphs."""
@@ -396,11 +400,10 @@ class AF3PreprocessingPipeline:
     def _step1_cif_to_pdb(self):
         """Step 1: Convert AF3 CIF files to PDB files."""
         try:
-            import pymol2
+            from Bio.PDB import MMCIFParser, PDBIO
         except ImportError as e:
             raise ImportError(
-                "pymol2 is required for CIF -> PDB conversion. "
-                "Use --start_from graph if you already have IGN inputs."
+                'No Biopython module is imported. Please install it.'
             ) from e
 
         success_count = 0
@@ -423,10 +426,12 @@ class AF3PreprocessingPipeline:
                 continue
 
             try:
-                with pymol2.PyMOL() as pymol:
-                    pymol.cmd.load(str(cif_file), "structure")
-                    pymol.cmd.save(str(pdb_file), selection="structure")
-
+                Parser = MMCIFParser(QUIET=True)
+                save = PDBIO() #Rewrite the structure biopython object to PDB format
+                structure = Parser.get_structure(pdbid, str(cif_file))
+                save.set_structure(structure)
+                save.save(str(pdb_file))
+    
                 success_count += 1
                 if self.verbose:
                     print(f"  [{i}/{len(self.pdb_ids)}] {pdbid}: OK")
@@ -460,9 +465,11 @@ class AF3PreprocessingPipeline:
                 continue
 
             try:
-                self._extract_protein(pdb_file, protein_file)
+                ligand_chain = self._get_ligand_chain_id(pdbid)
 
-                self._extract_ligand_pdb(pdb_file, ligand_pdb)
+                self._extract_protein(pdb_file, protein_file, ligand_chain)
+
+                self._extract_ligand_pdb(pdb_file, ligand_pdb, ligand_chain)
                 self._convert_pdb_to_sdf(ligand_pdb, ligand_sdf)
                 self._convert_sdf_to_mol2(ligand_sdf, ligand_mol2)
 
@@ -482,13 +489,40 @@ class AF3PreprocessingPipeline:
 
         print(f"Completed: {success_count}/{len(self.pdb_ids)}")
 
-    def _extract_protein(self, pdb_file: Path, output_file: Path):
-        """Extract protein ATOM records from a PDB file."""
+    def _get_ligand_chain_id(self, pdbid: str) -> str:
+        """Ligand chain = the shortest protein chain in dataset_dir/af_input/<id>.json.
+
+        Same rule as preprocess_pt.py, so the graph and the embeddings describe
+        the same ligand. pdbid is lower-cased by the pipeline, so match case-insensitively.
+        """
+        json_dir = self.dataset_dir / "af_input"
+        matches = [p for p in json_dir.glob("*.json") if p.stem.lower() == pdbid.lower()]
+        if not matches:
+            raise FileNotFoundError(f"No AF3 input JSON for {pdbid} in {json_dir}")
+
+        with matches[0].open() as f:
+            data = json.load(f)
+
+        chain_lengths = {}
+        for item in data.get("sequences", []):
+            if "protein" in item:
+                seq_len = len(item["protein"].get("sequence", ""))
+                for cid in item["protein"].get("id", []):
+                    chain_lengths[cid] = seq_len
+
+        if not chain_lengths:
+            raise ValueError(f"No protein chains found in {matches[0].name}")
+
+        return min(chain_lengths, key=chain_lengths.get)
+
+    def _extract_protein(self, pdb_file: Path, output_file: Path, ligand_chain: str):
+        """Extract protein ATOM records (every chain except the ligand chain)."""
         protein_lines = []
 
         with pdb_file.open("r") as f:
             for line in f:
-                if line.startswith("ATOM"):
+                # PDB column 22 (index 21) is the chain ID
+                if line.startswith("ATOM") and line[21] != ligand_chain:
                     protein_lines.append(line)
 
         if not protein_lines:
@@ -499,17 +533,18 @@ class AF3PreprocessingPipeline:
                 f.write(line)
             f.write("END\n")
 
-    def _extract_ligand_pdb(self, pdb_file: Path, output_file: Path):
-        """Extract ligand HETATM and CONECT records from a PDB file."""
+    def _extract_ligand_pdb(self, pdb_file: Path, output_file: Path, ligand_chain: str):
+        """Write the ligand chain's atoms as HETATM records (the chain is treated as the ligand)."""
         ligand_lines = []
 
         with pdb_file.open("r") as f:
             for line in f:
-                if line.startswith("HETATM") or line.startswith("CONECT"):
-                    ligand_lines.append(line)
+                if line.startswith("ATOM") and line[21] == ligand_chain:
+                    # "ATOM  " and "HETATM" are both 6 characters
+                    ligand_lines.append("HETATM" + line[6:])
 
         if not ligand_lines:
-            raise ValueError("No ligand HETATM/CONECT records found")
+            raise ValueError(f"No atoms found for ligand chain {ligand_chain}")
 
         with output_file.open("w") as f:
             for line in ligand_lines:
@@ -518,7 +553,7 @@ class AF3PreprocessingPipeline:
 
     def _convert_pdb_to_sdf(self, pdb_file: Path, sdf_file: Path):
         """Convert ligand PDB to SDF with OpenBabel."""
-        cmd = ["obabel", str(pdb_file), "-O", str(sdf_file)]
+        cmd = [OBABEL, str(pdb_file), "-O", str(sdf_file)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
         if result.returncode != 0 or not sdf_file.exists():
@@ -526,7 +561,7 @@ class AF3PreprocessingPipeline:
 
     def _convert_sdf_to_mol2(self, sdf_file: Path, mol2_file: Path):
         """Convert ligand SDF to MOL2 with OpenBabel."""
-        cmd = ["babel", "-isdf", str(sdf_file), "-omol2", "-O", str(mol2_file)]
+        cmd = [OBABEL, str(sdf_file), "-O", str(mol2_file)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
         if result.returncode != 0 or not mol2_file.exists():
@@ -560,7 +595,7 @@ class AF3PreprocessingPipeline:
             if sdf_file.exists():
                 return True
 
-            cmd = ["babel", "-imol2", str(mol2_file), "-osdf", str(sdf_file), "-h"]
+            cmd = [OBABEL, str(mol2_file), "-O", str(sdf_file), "-h"]
             result = subprocess.run(cmd, capture_output=True, text=True)
 
             if result.returncode != 0 or not sdf_file.exists():
@@ -823,4 +858,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    HERE = Path(__file__).parent.parent
+
+    pipeline = AF3PreprocessingPipeline(
+            dataset_dir= HERE/'SKEMPI_v1',
+            label_csv=None,
+            num_process=4,
+            verbose=True,
+            start_from='all',
+        )
+    pipeline.run()

@@ -45,7 +45,7 @@ def get_heavy_atom_count(smiles: str) -> int:
     except Exception:
         return 0
 
-def parse_structure_and_find_pocket(cif_path, pdb_id, threshold=10.0):
+def parse_structure_and_find_pocket(cif_path, pdb_id, ligand_id, threshold=10.0):
     if not os.path.exists(cif_path):
         return None, f"CIF file missing: {cif_path}"
 
@@ -56,14 +56,16 @@ def parse_structure_and_find_pocket(cif_path, pdb_id, threshold=10.0):
         return None, f"CIF parsing error: {e}"
 
     peptide_atoms = []
+    is_peptide = False
     protein_ca_atoms = []
+    is_protein = False
 
     for model in structure:
+        protein_index = 1
         for chain in model:
             if not chain: continue
 
-            residues_len = len([r for r in chain])
-            if residues_len < 31: 
+            if chain.get_id() == ligand_id: 
                 is_peptide=True 
 
                 for residue in chain: 
@@ -76,22 +78,22 @@ def parse_structure_and_find_pocket(cif_path, pdb_id, threshold=10.0):
                 is_protein = True
                 for residue in chain:
                     if 'CA' in residue:
-                        protein_ca_atoms.append(residue['CA']) #You can index atoms by this way with name
+                        protein_ca_atoms.append(residue['CA']) #You can index atoms by this way with name 
 
     if not is_peptide:
         return None, "No peptide atoms found"
     if not is_protein:
-        return None, "No protein CA atoms found"
+        return None, "No reference protein CA atoms found"
 
     # Neighbor Search
-    ns = NeighborSearch(protein_ca_atoms)
+    ns = NeighborSearch(protein_ca_atoms) 
     nearby_residues = set()
-
+ 
     for pep_atom in peptide_atoms:
         nearby_ca_atoms = ns.search(pep_atom.coord, threshold, level='A')
         for ca_atom in nearby_ca_atoms:
             residue = ca_atom.get_parent()
-            # (ChainID, ResidueIndex_1based, ResName)
+                # (ChainID, ResidueIndex_1based, ResName)
             nearby_residues.add((residue.get_parent().get_id(), residue.get_id()[1], residue.get_resname()))
             
     return nearby_residues, None
@@ -129,10 +131,11 @@ def process_single_pdb(pdb_id, dataset_name, base_af_input, base_af_output, outp
                     for cid in p_ids:
                         chain_lengths[cid] = seq_len
                         chain_order.append(cid)
-                        if seq_len < 31: 
-                            peptide_len += seq_len
-                        else: 
-                            protein_len_sum += seq_len
+
+                    
+                    peptide_len_id = min(chain_lengths, key=chain_lengths.get) #Returns the id for dict not the values.
+                    peptide_len = chain_lengths[peptide_len_id]
+                    protein_len_sum = sum(l for k,l in chain_lengths.items() if k != peptide_len_id) 
                 
                 elif 'ligand' in item: #Omitted because we don't use any in our script
                     l_smiles = item['ligand'].get('smiles', '')
@@ -159,7 +162,7 @@ def process_single_pdb(pdb_id, dataset_name, base_af_input, base_af_output, outp
     except Exception as e:
         return {"status": "ERROR", "reason": f"NPZ load failed: {e}"}
 
-    nearby_res_set, err_msg = parse_structure_and_find_pocket(cif_path, pdb_id, threshold=10.0)
+    nearby_res_set, err_msg = parse_structure_and_find_pocket(cif_path, pdb_id, ligand_id=peptide_len_id, threshold=10.0)
     
     if nearby_res_set is None:
         return {"status": "ERROR", "reason": f"Structure Analysis failed: {err_msg}"}
@@ -178,12 +181,11 @@ def process_single_pdb(pdb_id, dataset_name, base_af_input, base_af_output, outp
         
         # 0-based token index
         token_idx = chain_offsets[chain_id] + res_idx - 1
-        
-        if token_idx < protein_len_sum:
-            indices_to_keep.add(token_idx)
-    
-    peptide_indices = list(range(protein_len_sum, trimmed_len))
-    final_indices = sorted(list(indices_to_keep) + peptide_indices)
+        indices_to_keep.add(token_idx)
+
+    ligand_start = chain_offsets[peptide_len_id]
+    peptide_indices = list(range(ligand_start, ligand_start+peptide_len))
+    final_indices = sorted(indices_to_keep) + peptide_indices #Protein in interacting region comes first followed by the peptide/protein complex.
     
     if len(final_indices) == 0:
         return {"status": "FAIL", "reason": "No tokens extracted (empty pocket?)"}
