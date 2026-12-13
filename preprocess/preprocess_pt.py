@@ -55,44 +55,40 @@ def parse_structure_and_find_pocket(cif_path, pdb_id, threshold=10.0):
     except Exception as e:
         return None, f"CIF parsing error: {e}"
 
-    ligand_atoms = []
+    peptide_atoms = []
     protein_ca_atoms = []
 
     for model in structure:
         for chain in model:
             if not chain: continue
-            
-            is_ligand_chain = True
-            is_protein_chain = False
-            
-            for residue in chain:
-                if residue.get_id()[0] == ' ': 
-                    is_ligand_chain = False
-                    is_protein_chain = True
-                    break 
-            
-            if is_ligand_chain:
-                for residue in chain:
+
+            residues_len = len([r for r in chain])
+            if residues_len < 31: 
+                is_peptide=True 
+
+                for residue in chain: 
                     if residue.get_resname() in ['HOH', 'WAT']: continue
                     for atom in residue:
                         if atom.element != 'H': 
-                            ligand_atoms.append(atom)
-            elif is_protein_chain:
+                            peptide_atoms.append(atom)
+
+            else:
+                is_protein = True
                 for residue in chain:
                     if 'CA' in residue:
-                        protein_ca_atoms.append(residue['CA'])
+                        protein_ca_atoms.append(residue['CA']) #You can index atoms by this way with name
 
-    if not ligand_atoms:
-        return None, "No ligand atoms found"
-    if not protein_ca_atoms:
+    if not is_peptide:
+        return None, "No peptide atoms found"
+    if not is_protein:
         return None, "No protein CA atoms found"
 
     # Neighbor Search
     ns = NeighborSearch(protein_ca_atoms)
     nearby_residues = set()
 
-    for lig_atom in ligand_atoms:
-        nearby_ca_atoms = ns.search(lig_atom.coord, threshold, level='A')
+    for pep_atom in peptide_atoms:
+        nearby_ca_atoms = ns.search(pep_atom.coord, threshold, level='A')
         for ca_atom in nearby_ca_atoms:
             residue = ca_atom.get_parent()
             # (ChainID, ResidueIndex_1based, ResName)
@@ -117,28 +113,32 @@ def process_single_pdb(pdb_id, dataset_name, base_af_input, base_af_output, outp
         output_name = json_data.get("name", pdb_id)
         
         protein_len_sum = 0
-        ligand_len = 0
+        peptide_len = 0
         chain_lengths = {} 
         chain_order = []   
+        ligand_len = 0
 
         if 'sequences' in json_data:
             for item in json_data['sequences']:
                 if 'protein' in item:
                     p_info = item['protein']
                     p_seq = p_info.get('sequence', '')
-                    p_ids = p_info.get('id', [])
+                    p_ids = p_info.get('id', []) #Returns empty list if no chain is available
                     seq_len = len(p_seq)
-                    
+
                     for cid in p_ids:
                         chain_lengths[cid] = seq_len
                         chain_order.append(cid)
-                        protein_len_sum += seq_len
+                        if seq_len < 31: 
+                            peptide_len += seq_len
+                        else: 
+                            protein_len_sum += seq_len
                 
-                elif 'ligand' in item:
+                elif 'ligand' in item: #Omitted because we don't use any in our script
                     l_smiles = item['ligand'].get('smiles', '')
                     ligand_len += get_heavy_atom_count(l_smiles)
 
-        expected_total = protein_len_sum + ligand_len
+        expected_total = protein_len_sum + peptide_len
 
     except Exception as e:
         return {"status": "ERROR", "reason": f"JSON parse error: {e}"}
@@ -182,8 +182,8 @@ def process_single_pdb(pdb_id, dataset_name, base_af_input, base_af_output, outp
         if token_idx < protein_len_sum:
             indices_to_keep.add(token_idx)
     
-    ligand_indices = list(range(protein_len_sum, trimmed_len))
-    final_indices = sorted(list(indices_to_keep) + ligand_indices)
+    peptide_indices = list(range(protein_len_sum, trimmed_len))
+    final_indices = sorted(list(indices_to_keep) + peptide_indices)
     
     if len(final_indices) == 0:
         return {"status": "FAIL", "reason": "No tokens extracted (empty pocket?)"}
@@ -208,7 +208,7 @@ def process_single_pdb(pdb_id, dataset_name, base_af_input, base_af_output, outp
         "pdbid": pdb_id,           
         "output_name": output_name, 
         "original_protein_len": protein_len_sum,
-        "ligand_length": ligand_len,
+        "peptide_length": peptide_len,
         "original_total_len": trimmed_len,
         "protein_length": len(indices_to_keep),
         "total_length": len(final_indices)
@@ -221,6 +221,7 @@ def main():
         "--dataset_root",
         type=str,
         required=True,
+        default="tests/sample_data/SAMPLE",  #Set up the main directory here
         help='Dataset root dir'
     )
 
@@ -268,7 +269,7 @@ def main():
     if results:
         csv_path = os.path.join(csv_save_dir, f"{dataset_name}.csv")
         df = pd.DataFrame(results)
-        cols = ["pdbid", "output_name", "original_protein_len", "ligand_length", "original_total_len",
+        cols = ["pdbid", "output_name", "original_protein_len", "peptide_length", "original_total_len",
                 "protein_length", "total_length"]
         df = df[cols]
         df.to_csv(csv_path, index=False)
